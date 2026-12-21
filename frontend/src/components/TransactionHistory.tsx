@@ -1,262 +1,585 @@
-import { useState, useEffect, useMemo } from "react";
-import { api, TransactionRecord, TransactionDetails } from "../api";
+import { useState, useEffect } from "react";
+import { api, TransactionRecord } from "../api";
 import "./TransactionHistory.css";
-import { formatNumber } from "../utils/format";
+import { formatDateTime, formatNumber } from "../utils/format";
 import { CopyButton } from "./CopyButton";
+import { TransactionDetailView } from "./TransactionDetailView";
+import { getStellarExpertTxUrl, formatTxHash } from "../lib/explorer";
+import { useNetwork } from "../context/NetworkContext";
+import { TableSkeleton } from "./Skeleton";
+import { useTransactionHistory } from "../hooks/queries/useTransactionHistory";
+import { EmptyState } from "./EmptyState";
+import { TruncatedText } from "./TruncatedText";
 
 interface TransactionHistoryProps {
   contractId: string;
+  selectedTxHash?: string | null;
+  onSelectTxHash?: (hash: string | null) => void;
 }
 
-type StatusFilter = "" | "pending" | "confirmed" | "failed";
-type RangeFilter = "" | "7" | "30" | "90";
+interface HistoryFilters {
+  type: "" | "distribute" | "initialize";
+  recipient: string;
+  startDate: string;
+  endDate: string;
+}
 
-const RANGE_LABELS: Record<Exclude<RangeFilter, "">, string> = {
-  "7": "Last 7 days",
-  "30": "Last 30 days",
-  "90": "Last 90 days",
+const DEFAULT_FILTERS: HistoryFilters = {
+  type: "",
+  recipient: "",
+  startDate: "",
+  endDate: "",
 };
 
-function readParam(key: string): string {
-  if (typeof window === "undefined") return "";
-  return new URLSearchParams(window.location.search).get(key) ?? "";
-}
+type SortField = "timestamp" | "amount" | "initiator";
+type SortDirection = "asc" | "desc";
+
+const CATEGORY_OPTIONS: { value: "" | "primary" | "secondary" | "batch"; label: string }[] = [
+  { value: "", label: "All categories" },
+  { value: "primary", label: "Primary" },
+  { value: "secondary", label: "Secondary" },
+  { value: "batch", label: "Batch" },
+];
 
 export const TransactionHistory: React.FC<TransactionHistoryProps> = ({
   contractId,
+  selectedTxHash: propSelectedTxHash,
+  onSelectTxHash,
 }) => {
-  const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { network } = useNetwork();
   const [offset, setOffset] = useState(0);
-  const [total, setTotal] = useState(0);
-  const [selected, setSelected] = useState<TransactionDetails | null>(null);
-  const [modalLoading, setModalLoading] = useState(false);
+  const [localSelectedTxHash, setLocalSelectedTxHash] = useState<string | null>(null);
+
+  // Per-row "refresh status" state (#712): tracks which pending transaction's
+  // status is currently being re-checked against Horizon, and surfaces the
+  // outcome (or a friendly message when it's still not resolved) inline.
+  const [refreshingTxHash, setRefreshingTxHash] = useState<string | null>(null);
+  const [refreshMessage, setRefreshMessage] = useState<{ txHash: string; text: string } | null>(null);
+
+  // Export panel state
+  const [showExportPanel, setShowExportPanel] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportFilter, setExportFilter] = useState<{ startDate: string | null; endDate: string | null }>({
+    startDate: null,
+    endDate: null,
+  });
+
+  // Search / filter state
+  const [filters, setFilters] = useState<HistoryFilters>(DEFAULT_FILTERS);
+  const [pendingFilters, setPendingFilters] = useState<HistoryFilters>(DEFAULT_FILTERS);
+  const [showFilterPanel, setShowFilterPanel] = useState(false);
+
+  // Client-side token/category/sort (#754): applied in memory over the
+  // fetched page, on top of the server-side date/type/recipient/search/token filters above.
+  // Note: categoryFilter (primary/secondary/batch) cannot be fully server-side without schema changes
+  // and remains client-side for now.
+  const [searchQuery, setSearchQuery] = useState("");
+  const [tokenFilter, setTokenFilter] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<"" | "primary" | "secondary" | "batch">("");
+  const [sortField, setSortField] = useState<SortField>("timestamp");
+  const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
+
   const LIMIT = 10;
 
-  // ─── Filters (#413) ──────────────────────────────────────────────────────
-  const [search, setSearch] = useState(() => readParam("q"));
-  const [debouncedSearch, setDebouncedSearch] = useState(() => readParam("q"));
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>(
-    () => readParam("status") as StatusFilter,
+  const activeTxHash = propSelectedTxHash !== undefined ? propSelectedTxHash : localSelectedTxHash;
+
+  // Build API filter object from current filter state
+  const apiFilters = (() => {
+    const f: Parameters<typeof api.getTransactionHistory>[3] = {};
+    if (filters.type) f.type = filters.type as "distribute" | "initialize";
+    if (filters.recipient) f.recipient = filters.recipient;
+    if (filters.startDate) f.startDate = filters.startDate;
+    if (filters.endDate) f.endDate = filters.endDate;
+    if (searchQuery) f.search = searchQuery;
+    if (tokenFilter) f.token = tokenFilter;
+    return f;
+  })();
+
+  // React Query hook — automatically cached and deduplicated (#832)
+  const {
+    data: historyData,
+    isLoading: loading,
+    isFetching,
+    isError,
+    error: queryError,
+    refetch,
+  } = useTransactionHistory(contractId, LIMIT, offset, apiFilters);
+
+  const transactions: TransactionRecord[] = historyData?.data ?? [];
+  const total = historyData?.pagination?.total ?? 0;
+  const error = isError ? (queryError as Error)?.message ?? "Failed to fetch history" : null;
+  const refreshing = isFetching && !loading;
+
+  const hasActiveFilters =
+    filters.type !== "" ||
+    filters.recipient !== "" ||
+    filters.startDate !== "" ||
+    filters.endDate !== "" ||
+    searchQuery !== "" ||
+    tokenFilter !== "" ||
+    categoryFilter !== "";
+
+  // Filters other than the free-text search, for the no-results message.
+  const activeFilterCount = [
+    filters.type,
+    filters.recipient,
+    filters.startDate,
+    filters.endDate,
+    tokenFilter,
+    categoryFilter,
+  ].filter((v) => v !== "").length;
+
+  function handleSelectTxHash(hash: string | null) {
+    if (onSelectTxHash) {
+      onSelectTxHash(hash);
+    } else {
+      setLocalSelectedTxHash(hash);
+    }
+  }
+
+  // #712: safely re-check a pending/delayed transaction's status against
+  // Horizon. Never marks a transaction confirmed on the client's say-so —
+  // the `status: "confirmed"` field below is ignored by the backend, which
+  // derives the real outcome from polling Horizon itself (see
+  // POST /transaction/confirm/:txHash); this call only asks it to look again.
+  const handleRefreshStatus = async (tx: TransactionRecord) => {
+    if (!tx.txHash || refreshingTxHash) return;
+    setRefreshingTxHash(tx.txHash);
+    setRefreshMessage(null);
+    try {
+      const result = await api.confirmTransaction(tx.txHash, {
+        status: "confirmed",
+        transactionId: tx.id,
+      });
+      setRefreshMessage({
+        txHash: tx.txHash,
+        text: result.message ?? "Status updated.",
+      });
+      // Refetch through the active query hook so the visible table updates immediately.
+      void refetch();
+    } catch (err) {
+      // A failed refresh (including a Horizon polling timeout) means the
+      // transaction's true status still isn't known — not that anything is
+      // newly broken. Surface it as "still pending", not as an error.
+      setRefreshMessage({
+        txHash: tx.txHash,
+        text: "Still pending — Horizon hasn't confirmed this yet. Try again shortly.",
+      });
+    } finally {
+      setRefreshingTxHash(null);
+    }
+  };
+
+  function applyFilters() {
+    setFilters(pendingFilters);
+    setOffset(0);
+  }
+
+  function resetFilters() {
+    setPendingFilters(DEFAULT_FILTERS);
+    setFilters(DEFAULT_FILTERS);
+    setSearchQuery("");
+    setTokenFilter("");
+    setCategoryFilter("");
+    setSortField("timestamp");
+    setSortDirection("desc");
+    setOffset(0);
+  }
+
+  const isBatch = (tx: TransactionRecord) => (tx.payoutCount ?? 0) > 1;
+  const isSecondaryTx = (type: string) => type.startsWith("secondary_");
+
+  function matchesCategory(tx: TransactionRecord, category: "" | "primary" | "secondary" | "batch") {
+    if (!category) return true;
+    if (category === "batch") return isBatch(tx);
+    if (category === "secondary") return isSecondaryTx(tx.type);
+    return !isSecondaryTx(tx.type);
+  }
+
+  function sortTransactions(txs: TransactionRecord[]): TransactionRecord[] {
+    const dir = sortDirection === "asc" ? 1 : -1;
+    return [...txs].sort((a, b) => {
+      if (sortField === "amount") {
+        const av = Number(a.requestedAmount ?? 0);
+        const bv = Number(b.requestedAmount ?? 0);
+        return (av - bv) * dir;
+      }
+      if (sortField === "initiator") {
+        return a.initiatorAddress.localeCompare(b.initiatorAddress) * dir;
+      }
+      return (new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()) * dir;
+    });
+  }
+
+  const displayedTransactions = sortTransactions(
+    transactions.filter((tx) => matchesCategory(tx, categoryFilter)),
   );
-  const [initiatorFilter, setInitiatorFilter] = useState(() => readParam("initiator"));
-  const [rangeFilter, setRangeFilter] = useState<RangeFilter>(
-    () => readParam("range") as RangeFilter,
-  );
 
-  // Debounce the hash search (300ms) so we don't filter on every keystroke.
-  useEffect(() => {
-    const timer = setTimeout(() => setDebouncedSearch(search), 300);
-    return () => clearTimeout(timer);
-  }, [search]);
-
-  // Persist active filters in the URL query string.
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    const apply = (key: string, value: string) =>
-      value ? params.set(key, value) : params.delete(key);
-    apply("q", debouncedSearch);
-    apply("status", statusFilter);
-    apply("initiator", initiatorFilter);
-    apply("range", rangeFilter);
-    const qs = params.toString();
-    window.history.replaceState(null, "", qs ? `?${qs}` : window.location.pathname);
-  }, [debouncedSearch, statusFilter, initiatorFilter, rangeFilter]);
-
-  // Initiator options come from the currently loaded transactions.
-  const initiatorOptions = useMemo(() => {
-    const seen = new Set<string>();
-    for (const tx of transactions) seen.add(tx.initiatorAddress);
-    return Array.from(seen);
-  }, [transactions]);
-
-  const filtered = useMemo(() => {
-    const q = debouncedSearch.trim().toLowerCase();
-    const days = rangeFilter ? Number(rangeFilter) : 0;
-    const cutoff = days > 0 ? Date.now() - days * 86_400_000 : 0;
-    return transactions.filter((tx) => {
-      if (q && !(tx.txHash ?? "").toLowerCase().includes(q)) return false;
-      if (statusFilter && tx.status !== statusFilter) return false;
-      if (initiatorFilter && tx.initiatorAddress !== initiatorFilter) return false;
-      if (cutoff && new Date(tx.timestamp).getTime() < cutoff) return false;
+  function filterByDateRange(
+    txs: TransactionRecord[],
+    f: { startDate: string | null; endDate: string | null },
+  ): TransactionRecord[] {
+    return txs.filter((tx) => {
+      const ts = new Date(tx.timestamp).getTime();
+      if (f.startDate && ts < new Date(f.startDate).getTime()) return false;
+      if (f.endDate && ts > new Date(f.endDate + "T23:59:59").getTime()) return false;
       return true;
     });
-  }, [transactions, debouncedSearch, statusFilter, initiatorFilter, rangeFilter]);
+  }
 
-  const hasActiveFilters = Boolean(
-    debouncedSearch || statusFilter || initiatorFilter || rangeFilter,
-  );
+  function buildCSV(txs: TransactionRecord[]): string {
+    const header = ["ID", "Type", "Initiator", "Amount", "TX Hash", "Status", "Timestamp"].join(",");
+    const rows = txs.map((tx) =>
+      [
+        tx.id,
+        tx.type,
+        tx.initiatorAddress,
+        tx.requestedAmount ?? "",
+        tx.txHash ?? "",
+        tx.status,
+        tx.timestamp,
+      ]
+        .map((v) => `"${String(v).replace(/"/g, '""')}"`)
+        .join(","),
+    );
+    return [header, ...rows].join("\n");
+  }
 
-  const clearFilters = () => {
-    setSearch("");
-    setDebouncedSearch("");
-    setStatusFilter("");
-    setInitiatorFilter("");
-    setRangeFilter("");
-  };
+  function downloadCSV(csv: string, filename: string) {
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
 
-  const fetchHistory = async () => {
-    setLoading(true);
-    setError(null);
+  const handleExport = async () => {
+    setExporting(true);
     try {
-      const result = await api.getTransactionHistory(contractId, LIMIT, offset);
-      setTransactions(result.data || []);
-      setTotal(result.pagination?.total ?? 0);
+      const result = await api.getTransactionHistory(contractId, 10_000, 0);
+      const all: TransactionRecord[] = result.data ?? [];
+      const filtered = filterByDateRange(all, exportFilter);
+      if (filtered.length === 0) {
+        alert("No transactions found for the selected date range.");
+        return;
+      }
+      const csv = buildCSV(filtered);
+      const datePart = new Date().toISOString().split("T")[0];
+      downloadCSV(csv, `transactions-${contractId.slice(0, 8)}-${datePart}.csv`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to fetch history");
+      alert(err instanceof Error ? err.message : "Export failed");
     } finally {
-      setLoading(false);
+      setExporting(false);
     }
   };
 
+  // Reset offset when the contract changes
   useEffect(() => { setOffset(0); }, [contractId]);
-  useEffect(() => { fetchHistory(); }, [contractId, offset]);
 
-  const openModal = async (tx: TransactionRecord) => {
-    if (!tx.txHash) {
-      // No hash yet — show what we have without fetching details
-      setSelected({ ...tx });
-      return;
-    }
-    setModalLoading(true);
-    setSelected({ ...tx }); // show immediately with basic data
-    try {
-      const result = await api.getTransactionDetails(tx.txHash);
-      setSelected(result.data);
-    } catch {
-      // keep the basic data already shown
-    } finally {
-      setModalLoading(false);
-    }
+  const TYPE_LABELS: Record<string, string> = {
+    distribute: "Primary Distribution",
+    secondary_royalty: "Secondary Royalty",
+    secondary_distribute: "Secondary Distribution",
+    initialize: "Initialization",
   };
 
-  const closeModal = () => { setSelected(null); };
+  const isSecondary = (type: string) => type.startsWith("secondary_");
 
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case "confirmed": return "#4ade80";
-      case "failed":    return "#f87171";
-      default:          return "#facc15";
+  const getTypeLabel = (type: string) => TYPE_LABELS[type] ?? type;
+
+  // A pending transaction older than this is flagged "Delayed" rather than
+  // shown identically to one submitted moments ago — Horizon polling on the
+  // backend already gives up after its own timeout (see pollHorizonTransaction),
+  // so a still-pending row this old likely needs a manual refresh or investigation.
+  const DELAYED_PENDING_THRESHOLD_MS = 5 * 60 * 1000;
+
+  const KNOWN_STATUSES = ["pending", "confirmed", "failed"] as const;
+
+  function getStatusDisplay(tx: TransactionRecord): { label: string; color: string; textColor: string } {
+    if (!KNOWN_STATUSES.includes(tx.status as (typeof KNOWN_STATUSES)[number])) {
+      // Defensive: the API contract promises pending/confirmed/failed, but
+      // don't let an unexpected value silently render as "pending" (yellow).
+      return { label: "Unknown", color: "#94a3b8", textColor: "black" };
     }
-  };
+    if (tx.status === "confirmed") return { label: "confirmed", color: "#4ade80", textColor: "black" };
+    if (tx.status === "failed") return { label: "failed", color: "#f87171", textColor: "white" };
+
+    const ageMs = Date.now() - new Date(tx.timestamp).getTime();
+    if (Number.isFinite(ageMs) && ageMs > DELAYED_PENDING_THRESHOLD_MS) {
+      return { label: "Delayed", color: "#fb923c", textColor: "black" };
+    }
+    return { label: "pending", color: "#facc15", textColor: "black" };
+  }
 
   const formatDate = (dateString: string) => {
-    try { return new Date(dateString).toLocaleString(); }
+    try { return formatDateTime(dateString); }
     catch { return dateString; }
   };
 
-  const truncateAddress = (address: string) =>
-    `${address.slice(0, 6)}...${address.slice(-4)}`;
 
-  const truncateHash = (hash: string | null) =>
-    hash ? `${hash.slice(0, 8)}...${hash.slice(-8)}` : "Pending";
+  if (activeTxHash) {
+    return (
+      <TransactionDetailView
+        txHash={activeTxHash}
+        onBack={() => handleSelectTxHash(null)}
+      />
+    );
+  }
 
   return (
     <div className="transaction-history">
       <div className="history-header">
         <h2>Transaction History</h2>
-        <button onClick={fetchHistory} disabled={loading}>
-          {loading ? "Refreshing..." : "Refresh"}
-        </button>
+        <div className="history-header-actions">
+          <button
+            className="filter-toggle-btn"
+            onClick={() => setShowFilterPanel((v) => !v)}
+            aria-expanded={showFilterPanel}
+          >
+            {hasActiveFilters ? "Filters (active)" : "Filters"}
+          </button>
+          <button
+            className="export-toggle-btn"
+            onClick={() => setShowExportPanel((v) => !v)}
+            aria-expanded={showExportPanel}
+          >
+            ↓ Export CSV
+          </button>
+          <button onClick={() => void refetch()} disabled={loading || refreshing}>
+            {refreshing ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
       </div>
 
-      {error && <div className="error-message">{error}</div>}
+      {showFilterPanel && (
+        <div className="filter-panel" role="search" aria-label="Filter transactions">
+          <div className="filter-controls">
+            <label className="filter-label">
+              Recipient address
+              <input
+                type="text"
+                className="filter-input"
+                placeholder="Search by wallet address…"
+                value={pendingFilters.recipient}
+                onChange={(e) =>
+                  setPendingFilters((f) => ({ ...f, recipient: e.target.value }))
+                }
+              />
+            </label>
 
-      {transactions.length === 0 && !loading && (
-        <div className="empty-state">No transactions yet</div>
-      )}
+            <label className="filter-label">
+              Type
+              <select
+                className="filter-select"
+                value={pendingFilters.type}
+                onChange={(e) =>
+                  setPendingFilters((f) => ({
+                    ...f,
+                    type: e.target.value as HistoryFilters["type"],
+                  }))
+                }
+              >
+                <option value="">All types</option>
+                <option value="distribute">Distribute</option>
+                <option value="initialize">Initialize</option>
+              </select>
+            </label>
 
-      {transactions.length > 0 && (
-        <>
-          <div className="tx-filters" role="search" aria-label="Filter transactions">
-            <input
-              type="text"
-              className="tx-filter-search"
-              placeholder="Search by transaction hash…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              aria-label="Search by transaction hash"
-            />
-            <select
-              className="tx-filter-select"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as StatusFilter)}
-              aria-label="Filter by status"
-            >
-              <option value="">All statuses</option>
-              <option value="pending">Pending</option>
-              <option value="confirmed">Confirmed</option>
-              <option value="failed">Failed</option>
-            </select>
-            <select
-              className="tx-filter-select"
-              value={initiatorFilter}
-              onChange={(e) => setInitiatorFilter(e.target.value)}
-              aria-label="Filter by initiator"
-            >
-              <option value="">All initiators</option>
-              {initiatorOptions.map((addr) => (
-                <option key={addr} value={addr}>
-                  {truncateAddress(addr)}
-                </option>
-              ))}
-            </select>
-            <select
-              className="tx-filter-select"
-              value={rangeFilter}
-              onChange={(e) => setRangeFilter(e.target.value as RangeFilter)}
-              aria-label="Filter by date range"
-            >
-              <option value="">All time</option>
-              <option value="7">Last 7 days</option>
-              <option value="30">Last 30 days</option>
-              <option value="90">Last 90 days</option>
-            </select>
+            <label className="filter-label">
+              From
+              <input
+                type="date"
+                className="filter-date-input"
+                value={pendingFilters.startDate}
+                onChange={(e) =>
+                  setPendingFilters((f) => ({ ...f, startDate: e.target.value }))
+                }
+              />
+            </label>
+
+            <label className="filter-label">
+              To
+              <input
+                type="date"
+                className="filter-date-input"
+                value={pendingFilters.endDate}
+                onChange={(e) =>
+                  setPendingFilters((f) => ({ ...f, endDate: e.target.value }))
+                }
+              />
+            </label>
+
+            <label className="filter-label">
+              Category
+              <select
+                className="filter-select"
+                value={categoryFilter}
+                onChange={(e) =>
+                  setCategoryFilter(e.target.value as typeof categoryFilter)
+                }
+              >
+                {CATEGORY_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="filter-label">
+              Token
+              <input
+                type="text"
+                className="filter-input"
+                placeholder="e.g. native, USDC…"
+                value={tokenFilter}
+                onChange={(e) => setTokenFilter(e.target.value)}
+              />
+            </label>
+
+            <label className="filter-label">
+              Search
+              <input
+                type="text"
+                className="filter-input"
+                placeholder="Transaction ID or collaborator address…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                aria-label="Search by transaction ID or collaborator address"
+              />
+            </label>
+
+            <label className="filter-label">
+              Sort by
+              <select
+                className="filter-select"
+                value={sortField}
+                onChange={(e) => setSortField(e.target.value as SortField)}
+              >
+                <option value="timestamp">Date</option>
+                <option value="amount">Amount</option>
+                <option value="initiator">Collaborator</option>
+              </select>
+            </label>
+
+            <label className="filter-label">
+              Direction
+              <select
+                className="filter-select"
+                value={sortDirection}
+                onChange={(e) => setSortDirection(e.target.value as SortDirection)}
+              >
+                <option value="desc">Descending</option>
+                <option value="asc">Ascending</option>
+              </select>
+            </label>
+          </div>
+
+          <div className="filter-actions">
+            <button className="filter-apply-btn" onClick={applyFilters} disabled={loading}>
+              Apply filters
+            </button>
             {hasActiveFilters && (
-              <button type="button" className="tx-filter-clear" onClick={clearFilters}>
-                Clear all
+              <button className="filter-reset-btn" onClick={resetFilters}>
+                Reset all filters
               </button>
             )}
           </div>
+        </div>
+      )}
 
-          {hasActiveFilters && (
-            <div className="tx-filter-badges" aria-label="Active filters">
-              {debouncedSearch && (
-                <span className="tx-filter-badge">
-                  Hash: {debouncedSearch}
-                  <button type="button" aria-label="Clear hash filter" onClick={() => { setSearch(""); setDebouncedSearch(""); }}>×</button>
-                </span>
-              )}
-              {statusFilter && (
-                <span className="tx-filter-badge">
-                  Status: {statusFilter}
-                  <button type="button" aria-label="Clear status filter" onClick={() => setStatusFilter("")}>×</button>
-                </span>
-              )}
-              {initiatorFilter && (
-                <span className="tx-filter-badge">
-                  Initiator: {truncateAddress(initiatorFilter)}
-                  <button type="button" aria-label="Clear initiator filter" onClick={() => setInitiatorFilter("")}>×</button>
-                </span>
-              )}
-              {rangeFilter && (
-                <span className="tx-filter-badge">
-                  {RANGE_LABELS[rangeFilter]}
-                  <button type="button" aria-label="Clear date filter" onClick={() => setRangeFilter("")}>×</button>
-                </span>
-              )}
-            </div>
-          )}
-
-          <div className="tx-result-count" data-testid="tx-result-count">
-            {filtered.length} of {total} transactions
+      {showExportPanel && (
+        <div className="export-panel">
+          <div className="export-filters">
+            <label className="export-label">
+              From
+              <input
+                type="date"
+                className="export-date-input"
+                value={exportFilter.startDate ?? ""}
+                onChange={(e) =>
+                  setExportFilter((f) => ({ ...f, startDate: e.target.value || null }))
+                }
+              />
+            </label>
+            <label className="export-label">
+              To
+              <input
+                type="date"
+                className="export-date-input"
+                value={exportFilter.endDate ?? ""}
+                onChange={(e) =>
+                  setExportFilter((f) => ({ ...f, endDate: e.target.value || null }))
+                }
+              />
+            </label>
+            <button
+              className="export-btn"
+              onClick={handleExport}
+              disabled={exporting}
+            >
+              {exporting ? "Exporting…" : "Download CSV"}
+            </button>
           </div>
+          <p className="export-hint">
+            Leave dates blank to export all transactions. Amounts are converted from stroops to XLM.
+          </p>
+        </div>
+      )}
 
-          {filtered.length === 0 ? (
-            <div className="empty-state">No transactions match your filters</div>
-          ) : (
+      {error && (
+        <div className="error-message" role="alert" data-testid="history-error">
+          <p>{error}</p>
+          <button
+            type="button"
+            className="retry-btn"
+            onClick={() => void refetch()}
+            disabled={loading}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {transactions.length === 0 && loading && (
+        <>
+          <span className="sr-only">Loading transactions…</span>
+          <TableSkeleton rows={5} columns={6} headerHeight={45} rowHeight={53} label="Loading transactions…" />
+        </>
+      )}
+
+      {((transactions.length > 0 && displayedTransactions.length === 0) ||
+        (transactions.length === 0 && hasActiveFilters)) &&
+        !loading && (
+          <EmptyState
+            variant="no-results"
+            entityLabel="transactions"
+            query={searchQuery}
+            activeFilterCount={activeFilterCount}
+            onClearSearch={() => setSearchQuery("")}
+            onClearFilters={resetFilters}
+            clearFiltersLabel="Clear all filters"
+            testId="history-empty-state"
+          />
+        )}
+
+      {transactions.length === 0 && !hasActiveFilters && !loading && (
+        <EmptyState
+          variant="empty"
+          entityLabel="transactions"
+          description="Distributions and other contract transactions will appear here."
+          testId="history-empty-state"
+        />
+      )}
+
+
+
+      {transactions.length > 0 && displayedTransactions.length > 0 && (
+        <>
           <div className="transactions-table">
             <table>
               <thead>
@@ -270,48 +593,94 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((tx) => (
+                {displayedTransactions.map((tx) => (
                   <tr
                     key={tx.id}
                     className="tx-row-clickable"
-                    onClick={() => openModal(tx)}
+                    onClick={() => tx.txHash && handleSelectTxHash(tx.txHash)}
                     title="Click to view details"
                   >
-                    <td data-label="Type"><span className="tx-type">{tx.type}</span></td>
-                    <td data-label="Initiator" title={tx.initiatorAddress}>{truncateAddress(tx.initiatorAddress)}</td>
-                    <td data-label="Amount">{tx.requestedAmount ? formatNumber(tx.requestedAmount) : "—"}</td>
+                    <td>
+                      <span className={`tx-category ${isSecondary(tx.type) ? "tx-category-secondary" : "tx-category-primary"}`}>
+                        {isSecondary(tx.type) ? "Secondary" : "Primary"}
+                      </span>
+                      <span className="tx-type">{getTypeLabel(tx.type)}</span>
+                    </td>
+                    <td className="tx-initiator-cell"><TruncatedText text={tx.initiatorAddress} mode="middle" head={6} tail={4} label="Initiator" data-testid="tx-initiator" /></td>
+                    <td>{tx.requestedAmount ? formatNumber(tx.requestedAmount) : "—"}</td>
                     <td
                       className="tx-hash-cell"
-                      data-label="TX Hash"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <span className="tx-hash-text">{truncateHash(tx.txHash)}</span>
-                      {tx.txHash && (
-                        <CopyButton
-                          value={tx.txHash}
-                          label="transaction hash"
-                          size="sm"
-                        />
+                      {tx.txHash ? (
+                        <>
+                          <a
+                            href={getStellarExpertTxUrl(network, tx.txHash)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="tx-hash-link"
+                            aria-label={`View transaction ${tx.txHash} on Stellar Expert`}
+                            title={`View on Stellar Expert (${network})`}
+                          >
+                            {formatTxHash(tx.txHash)}
+                          </a>
+                          <CopyButton
+                            value={tx.txHash}
+                            label="transaction hash"
+                            size="sm"
+                          />
+                        </>
+                      ) : (
+                        <span
+                          className="tx-hash-pending"
+                          aria-label="Transaction hash not yet available"
+                        >
+                          Pending
+                        </span>
                       )}
                     </td>
-                    <td data-label="Status">
-                      <span
-                        className="status-badge"
-                        style={{
-                          backgroundColor: getStatusColor(tx.status),
-                          color: tx.status === "failed" ? "white" : "black",
-                        }}
-                      >
-                        {tx.status}
-                      </span>
+                    <td onClick={(e) => e.stopPropagation()}>
+                      {(() => {
+                        const display = getStatusDisplay(tx);
+                        const canRefresh = tx.status === "pending" && !!tx.txHash;
+                        const isRefreshingThis = refreshingTxHash === tx.txHash;
+                        return (
+                          <div className="status-cell">
+                            <span
+                              className="status-badge"
+                              style={{
+                                backgroundColor: display.color,
+                                color: display.textColor,
+                              }}
+                            >
+                              {display.label}
+                            </span>
+                            {canRefresh && (
+                              <button
+                                type="button"
+                                className="status-refresh-btn"
+                                onClick={() => handleRefreshStatus(tx)}
+                                disabled={isRefreshingThis}
+                                aria-label={`Refresh status for transaction ${tx.txHash}`}
+                              >
+                                {isRefreshingThis ? "Checking…" : "Refresh status"}
+                              </button>
+                            )}
+                            {refreshMessage && refreshMessage.txHash === tx.txHash && (
+                              <span className="status-refresh-message" role="status">
+                                {refreshMessage.text}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
-                    <td data-label="Timestamp">{formatDate(tx.timestamp)}</td>
+                    <td>{formatDate(tx.timestamp)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          )}
 
           <div className="pagination">
             <button onClick={() => setOffset(Math.max(0, offset - LIMIT))} disabled={offset === 0}>
@@ -330,106 +699,8 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({
         </>
       )}
 
-      {loading && <div className="loading">Loading transactions...</div>}
-
-      {/* Detail modal */}
-      {selected && (
-        <div className="tx-modal-overlay" onClick={closeModal} role="dialog" aria-modal="true" aria-label="Transaction details">
-          <div className="tx-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="tx-modal-header">
-              <h3>Transaction Details</h3>
-              <button className="tx-modal-close" onClick={closeModal} aria-label="Close">✕</button>
-            </div>
-
-            <div className="tx-modal-body">
-              <div className="tx-detail-row">
-                <span className="tx-detail-label">Type</span>
-                <span className="tx-type">{selected.type}</span>
-              </div>
-
-              <div className="tx-detail-row">
-                <span className="tx-detail-label">Status</span>
-                <span
-                  className="status-badge"
-                  style={{
-                    backgroundColor: getStatusColor(selected.status),
-                    color: selected.status === "failed" ? "white" : "black",
-                  }}
-                >
-                  {selected.status}
-                </span>
-              </div>
-
-              <div className="tx-detail-row">
-                <span className="tx-detail-label">TX Hash</span>
-                <span className="tx-detail-hash">
-                  <span className="tx-detail-mono">{selected.txHash ?? "Pending"}</span>
-                  {selected.txHash && (
-                    <CopyButton
-                      value={selected.txHash}
-                      label="transaction hash"
-                      size="sm"
-                    />
-                  )}
-                </span>
-              </div>
-
-              <div className="tx-detail-row">
-                <span className="tx-detail-label">Initiator</span>
-                <span className="tx-detail-mono">{selected.initiatorAddress}</span>
-              </div>
-
-              <div className="tx-detail-row">
-                <span className="tx-detail-label">Timestamp</span>
-                <span>{formatDate(selected.timestamp)}</span>
-              </div>
-
-              {selected.requestedAmount && (
-                <div className="tx-detail-row">
-                  <span className="tx-detail-label">Amount</span>
-                  <span>{formatNumber(selected.requestedAmount)}</span>
-                </div>
-              )}
-
-              {selected.tokenId && (
-                <div className="tx-detail-row">
-                  <span className="tx-detail-label">Token</span>
-                  <span className="tx-detail-mono">{selected.tokenId}</span>
-                </div>
-              )}
-
-              {selected.status === "failed" && selected.errorMessage && (
-                <div className="tx-detail-row tx-detail-error">
-                  <span className="tx-detail-label">Error</span>
-                  <span className="tx-error-text">{selected.errorMessage}</span>
-                </div>
-              )}
-
-              {modalLoading && (
-                <div className="tx-modal-loading">Loading payout details…</div>
-              )}
-
-              {!modalLoading && selected.payouts && selected.payouts.length > 0 && (
-                <div className="tx-payouts">
-                  <span className="tx-detail-label">Payouts</span>
-                  <table className="tx-payouts-table">
-                    <thead>
-                      <tr><th>Collaborator</th><th>Amount</th></tr>
-                    </thead>
-                    <tbody>
-                      {selected.payouts.map((p, i) => (
-                        <tr key={i}>
-                          <td className="tx-detail-mono">{p.collaboratorAddress}</td>
-                          <td>{formatNumber(p.amountReceived)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+      {loading && transactions.length > 0 && (
+        <div className="loading">Loading transactions...</div>
       )}
     </div>
   );
